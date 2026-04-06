@@ -1,0 +1,1 @@
+- [feedback_approval.md](feedback_approval.md) — Always ask permission before making any file changes

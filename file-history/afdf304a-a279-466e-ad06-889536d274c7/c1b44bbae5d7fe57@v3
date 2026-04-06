@@ -1,0 +1,461 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/knadh/koanf/providers/posflag"
+	"github.com/knadh/koanf/v2"
+	"github.com/spf13/pflag"
+)
+
+// InvBalanceResult holds the result from checking inventory balance vs empty SN
+type InvBalanceResult struct {
+	MatchCount     int
+	MismatchCount  int
+	NonSerialCount int
+	TotalChecked   int
+	Mismatches     []MismatchDetail
+}
+
+// MismatchDetail holds details about a mismatch
+type MismatchDetail struct {
+	PartID       int64
+	InvBalance   int
+	EmptySNCount int
+}
+
+// Inventory2Count holds count of inventory2 records
+type Inventory2Count struct {
+	TotalRecords int
+}
+
+func main() {
+	// 1. Create a new koanf instance.
+	k := koanf.New(".")
+
+	// 2. Define CLI flags.
+	f := pflag.NewFlagSet("test-sp", pflag.ContinueOnError)
+	f.String("sloc", "", "SLOC ID to test (required)")
+	f.Bool("verbose", false, "Enable verbose output")
+	f.Bool("summary", false, "Output summary only for batch processing")
+
+	// 3. Parse os.Args.
+	if err := f.Parse(os.Args[1:]); err != nil {
+		if err == pflag.ErrHelp {
+			os.Exit(0)
+		}
+		fmt.Printf("error parsing flags: %v\n", err)
+		os.Exit(1)
+	}
+
+	// 4. Load parsed flags into koanf.
+	if err := k.Load(posflag.Provider(f, ".", k), nil); err != nil {
+		fmt.Printf("error loading flags: %v\n", err)
+		os.Exit(1)
+	}
+
+	// 5. Read values from koanf.
+	sloc := k.String("sloc")
+	verbose := k.Bool("verbose")
+	summary := k.Bool("summary")
+
+	if sloc == "" {
+		fmt.Println("ERROR: --sloc is required")
+		fmt.Println("Usage: go run test_stored_procedures.go --sloc <sloc_id>")
+		os.Exit(1)
+	}
+
+	sloc = strings.ToUpper(sloc)
+
+	// Get executable path for .env lookup
+	execPath, err := os.Executable()
+	if err != nil {
+		execPath = "."
+	}
+	execDir := filepath.Dir(execPath)
+
+	// Try to load .env_migrate-inventory from same directory, fallback to current working directory
+	envPath := filepath.Join(execDir, ".env_migrate-inventory")
+	if _, err := os.Stat(envPath); os.IsNotExist(err) {
+		envPath = ".env_migrate-inventory"
+	}
+
+	envVars, err := loadEnvFile(envPath)
+	if err != nil {
+		fmt.Printf("Error loading .env_migrate-inventory file from %s: %v\n", envPath, err)
+		os.Exit(1)
+	}
+
+	dbHost := envVars["DB_HOST"]
+	dbPort := envVars["DB_PORT"]
+	dbUser := envVars["DB_USER"]
+	dbPass := envVars["DB_PASS"]
+	dbName := envVars["DB_NAME"]
+
+	if dbHost == "" || dbPort == "" || dbUser == "" || dbPass == "" || dbName == "" {
+		fmt.Println("Database credentials incomplete in .env_migrate-inventory file")
+		os.Exit(1)
+	}
+
+	// Build connection string
+	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s", dbUser, dbPass, dbHost, dbPort, dbName)
+
+	// Connect to database
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, connStr)
+	if err != nil {
+		fmt.Printf("Unable to connect to database: %v\n", err)
+		os.Exit(1)
+	}
+	defer conn.Close(ctx)
+
+	if summary {
+		// ========== SUMMARY MODE ==========
+		_, _ = conn.Exec(ctx, "CALL mpos.sp_check_inv_balance_vs_empty_sn($1)", sloc)
+		beforeBalanceResult := checkInvBalanceVsEmptySN(ctx, conn, sloc, false)
+		beforeInv2Count := getInventory2Count(ctx, conn, sloc)
+
+		// Execute procedures
+		var spError string
+		_, err = conn.Exec(ctx, "CALL mpos.fix_inventory_balance($1)", sloc)
+		if err != nil {
+			spError = fmt.Sprintf("fix_inv_bal1: %v", err)
+		}
+		_, err = conn.Exec(ctx, "CALL mpos.fix_double_so($1)", sloc)
+		if err != nil {
+			if spError != "" {
+				spError += "; "
+			}
+			spError += fmt.Sprintf("fix_double_so: %v", err)
+		}
+		_, err = conn.Exec(ctx, "CALL mpos.fix_inventory_balance($1)", sloc)
+		if err != nil {
+			if spError != "" {
+				spError += "; "
+			}
+			spError += fmt.Sprintf("fix_inv_bal2: %v", err)
+		}
+
+		_, _ = conn.Exec(ctx, "CALL mpos.sp_check_inv_balance_vs_empty_sn($1)", sloc)
+		afterBalanceResult := checkInvBalanceVsEmptySN(ctx, conn, sloc, false)
+		afterInv2Count := getInventory2Count(ctx, conn, sloc)
+
+		// Determine status
+		status := "OK"
+		if spError != "" {
+			status = "ERROR"
+		} else if afterBalanceResult.MismatchCount < beforeBalanceResult.MismatchCount {
+			status = "IMPROVED"
+		} else if afterBalanceResult.MismatchCount > beforeBalanceResult.MismatchCount {
+			status = "DEGRADED"
+		} else if beforeInv2Count.TotalRecords == 0 && afterInv2Count.TotalRecords == 0 {
+			status = "EMPTY"
+		}
+
+		// CSV format: SLOC,Match_Before,Mismatch_Before,NonSerial_Before,Match_After,Mismatch_After,NonSerial_After,Inv2_Before,Inv2_After,Inv2_Change,Status,Error
+		fmt.Printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s\n",
+			sloc,
+			beforeBalanceResult.MatchCount,
+			beforeBalanceResult.MismatchCount,
+			beforeBalanceResult.NonSerialCount,
+			afterBalanceResult.MatchCount,
+			afterBalanceResult.MismatchCount,
+			afterBalanceResult.NonSerialCount,
+			beforeInv2Count.TotalRecords,
+			afterInv2Count.TotalRecords,
+			afterInv2Count.TotalRecords-beforeInv2Count.TotalRecords,
+			status,
+			spError,
+		)
+	} else {
+		// ========== VERBOSE MODE ==========
+		fmt.Println("========================================")
+		fmt.Println("STORED PROCEDURE TEST FOR SLOC: " + sloc)
+		fmt.Println("========================================")
+		fmt.Println()
+
+		// BEFORE STATE
+		fmt.Println(">>> CAPTURING BEFORE STATE <<<")
+		fmt.Println()
+		fmt.Println("1. Calling sp_check_inv_balance_vs_empty_sn(sloc_id) - BEFORE")
+		fmt.Println("---------------------------------------------------")
+		_, _ = conn.Exec(ctx, "CALL mpos.sp_check_inv_balance_vs_empty_sn($1)", sloc)
+		beforeBalanceResult := checkInvBalanceVsEmptySN(ctx, conn, sloc, verbose)
+		fmt.Println()
+		fmt.Printf("   RESULT: Match=%d, Mismatch=%d, Non-Serial=%d, Total=%d\n",
+			beforeBalanceResult.MatchCount, beforeBalanceResult.MismatchCount,
+			beforeBalanceResult.NonSerialCount, beforeBalanceResult.TotalChecked)
+
+		if len(beforeBalanceResult.Mismatches) > 0 {
+			fmt.Println("   MISMATCH DETAILS (BEFORE):")
+			for _, m := range beforeBalanceResult.Mismatches {
+				fmt.Printf("      PartID=%d, InvBalance=%d, EmptySN=%d\n", m.PartID, m.InvBalance, m.EmptySNCount)
+			}
+		}
+		fmt.Println()
+
+		fmt.Println("2. SELECT COUNT(*) FROM mpos.inventory2 WHERE sloc_id = '" + sloc + "' - BEFORE")
+		fmt.Println("---------------------------------------------------")
+		beforeInv2Count := getInventory2Count(ctx, conn, sloc)
+		fmt.Printf("   Total inventory2 records for sloc '%s': %d\n", sloc, beforeInv2Count.TotalRecords)
+		fmt.Println()
+
+		// EXECUTE STORED PROCEDURES
+		fmt.Println(">>> EXECUTING STORED PROCEDURES <<<")
+		fmt.Println()
+
+		var spError string
+		fmt.Println("3. Calling mpos.fix_inventory_balance('" + sloc + "')")
+		fmt.Println("---------------------------------------------------")
+		_, err = conn.Exec(ctx, "CALL mpos.fix_inventory_balance($1)", sloc)
+		if err != nil {
+			fmt.Printf("   Error: %v\n", err)
+			spError = fmt.Sprintf("fix_inventory_balance: %v", err)
+		} else {
+			fmt.Println("   fix_inventory_balance executed successfully")
+		}
+		fmt.Println()
+
+		fmt.Println("4. Calling mpos.fix_double_so('" + sloc + "')")
+		fmt.Println("---------------------------------------------------")
+		_, err = conn.Exec(ctx, "CALL mpos.fix_double_so($1)", sloc)
+		if err != nil {
+			fmt.Printf("   Error: %v\n", err)
+			spError = fmt.Sprintf("fix_double_so: %v", err)
+		} else {
+			fmt.Println("   fix_double_so executed successfully")
+		}
+		fmt.Println()
+
+		fmt.Println("5. Calling mpos.fix_inventory_balance('" + sloc + "') AGAIN")
+		fmt.Println("---------------------------------------------------")
+		_, err = conn.Exec(ctx, "CALL mpos.fix_inventory_balance($1)", sloc)
+		if err != nil {
+			fmt.Printf("   Error: %v\n", err)
+		} else {
+			fmt.Println("   fix_inventory_balance executed successfully (2nd call)")
+		}
+		fmt.Println()
+
+		// AFTER STATE
+		fmt.Println(">>> CAPTURING AFTER STATE <<<")
+		fmt.Println()
+		fmt.Println("6. Calling sp_check_inv_balance_vs_empty_sn(sloc_id) - AFTER")
+		fmt.Println("---------------------------------------------------")
+		_, _ = conn.Exec(ctx, "CALL mpos.sp_check_inv_balance_vs_empty_sn($1)", sloc)
+		afterBalanceResult := checkInvBalanceVsEmptySN(ctx, conn, sloc, verbose)
+		fmt.Println()
+		fmt.Printf("   RESULT: Match=%d, Mismatch=%d, Non-Serial=%d, Total=%d\n",
+			afterBalanceResult.MatchCount, afterBalanceResult.MismatchCount,
+			afterBalanceResult.NonSerialCount, afterBalanceResult.TotalChecked)
+
+		if len(afterBalanceResult.Mismatches) > 0 {
+			fmt.Println("   MISMATCH DETAILS (AFTER):")
+			for _, m := range afterBalanceResult.Mismatches {
+				fmt.Printf("      PartID=%d, InvBalance=%d, EmptySN=%d\n", m.PartID, m.InvBalance, m.EmptySNCount)
+			}
+		}
+		fmt.Println()
+
+		fmt.Println("7. SELECT COUNT(*) FROM mpos.inventory2 WHERE sloc_id = '" + sloc + "' - AFTER")
+		fmt.Println("---------------------------------------------------")
+		afterInv2Count := getInventory2Count(ctx, conn, sloc)
+		fmt.Printf("   Total inventory2 records for sloc '%s': %d\n", sloc, afterInv2Count.TotalRecords)
+		fmt.Println()
+
+		// COMPARISON SUMMARY
+		fmt.Println("========================================")
+		fmt.Println("COMPARISON SUMMARY")
+		fmt.Println("========================================")
+		fmt.Println()
+		fmt.Println("sp_check_inv_balance_vs_empty_sn results:")
+		fmt.Printf("   BEFORE: Match=%d, Mismatch=%d, Non-Serial=%d\n",
+			beforeBalanceResult.MatchCount, beforeBalanceResult.MismatchCount, beforeBalanceResult.NonSerialCount)
+		fmt.Printf("   AFTER:  Match=%d, Mismatch=%d, Non-Serial=%d\n",
+			afterBalanceResult.MatchCount, afterBalanceResult.MismatchCount, afterBalanceResult.NonSerialCount)
+		fmt.Println()
+		fmt.Println("inventory2 record count comparison:")
+		fmt.Printf("   BEFORE: %d records\n", beforeInv2Count.TotalRecords)
+		fmt.Printf("   AFTER:  %d records\n", afterInv2Count.TotalRecords)
+		fmt.Printf("   CHANGE: %d records\n", afterInv2Count.TotalRecords-beforeInv2Count.TotalRecords)
+		if spError != "" {
+			fmt.Println()
+			fmt.Printf("   ERROR: %s\n", spError)
+		}
+		fmt.Println()
+		fmt.Println("========================================")
+		fmt.Println("TEST COMPLETED")
+		fmt.Println("========================================")
+	}
+}
+
+// checkInvBalanceVsEmptySN replicates the logic of sp_check_inv_balance_vs_empty_sn
+// to get match/mismatch/non-serial counts as return values
+func checkInvBalanceVsEmptySN(ctx context.Context, conn *pgx.Conn, sloc string, verbose bool) InvBalanceResult {
+	result := InvBalanceResult{}
+
+	rows, err := conn.Query(ctx, `
+		SELECT DISTINCT ON (part_id)
+			part_id,
+			sloc_id,
+			inv_balance
+		FROM mpos.inventory2
+		WHERE sloc_id = $1
+		ORDER BY part_id, inv_ts DESC, created DESC
+	`, sloc)
+	if err != nil {
+		fmt.Printf("   Error querying inventory2: %v\n", err)
+		return result
+	}
+	defer rows.Close()
+
+	type partBalance struct {
+		partID     int64
+		slocID     string
+		invBalance int
+	}
+
+	var parts []partBalance
+	for rows.Next() {
+		var pb partBalance
+		if err := rows.Scan(&pb.partID, &pb.slocID, &pb.invBalance); err != nil {
+			fmt.Printf("   Error scanning row: %v\n", err)
+			continue
+		}
+		parts = append(parts, pb)
+	}
+
+	for _, pb := range parts {
+		// Check if this part_id exists in pn_serial at all (regardless of sloc)
+		var pnExists bool
+		err := conn.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM mpos.pn_serial WHERE part_id = $1
+			)
+		`, pb.partID).Scan(&pnExists)
+		if err != nil {
+			if verbose {
+				fmt.Printf("   Error checking pn_serial existence: %v\n", err)
+			}
+			continue
+		}
+
+		if !pnExists {
+			// Non-serial item
+			result.NonSerialCount++
+			result.TotalChecked++
+			if verbose {
+				fmt.Printf("   part_id: %d | sloc_id: %s | inv_balance: %d | status: NON-SERIAL\n",
+					pb.partID, pb.slocID, pb.invBalance)
+			}
+		} else {
+			// Serial item: count rows where part_sn_desc = '' AND part_status = 1
+			var emptyCount int
+			err := conn.QueryRow(ctx, `
+				SELECT COUNT(*)
+				FROM mpos.pn_serial
+				WHERE part_id = $1
+				  AND part_curr_sloc = $2
+				  AND part_status = 1
+			`, pb.partID, sloc).Scan(&emptyCount)
+			if err != nil {
+				if verbose {
+					fmt.Printf("   Error counting empty SN: %v\n", err)
+				}
+				continue
+			}
+
+			isMatch := pb.invBalance == emptyCount
+			if isMatch {
+				result.MatchCount++
+			} else {
+				result.MismatchCount++
+				result.Mismatches = append(result.Mismatches, MismatchDetail{
+					PartID:       pb.partID,
+					InvBalance:   pb.invBalance,
+					EmptySNCount: emptyCount,
+				})
+			}
+			result.TotalChecked++
+
+			if verbose {
+				status := "MATCH"
+				if !isMatch {
+					status = "MISMATCH"
+				}
+				fmt.Printf("   part_id: %d | sloc_id: %s | inv_balance: %d | empty_sn_count: %d | status: %s\n",
+					pb.partID, pb.slocID, pb.invBalance, emptyCount, status)
+			}
+		}
+	}
+
+	return result
+}
+
+// getInventory2Count returns the count of inventory2 records for a given sloc
+func getInventory2Count(ctx context.Context, conn *pgx.Conn, sloc string) Inventory2Count {
+	result := Inventory2Count{}
+
+	var count int
+	err := conn.QueryRow(ctx, "SELECT COUNT(*) FROM mpos.inventory2 WHERE sloc_id = $1", sloc).Scan(&count)
+	if err != nil {
+		fmt.Printf("   Error querying inventory2 count: %v\n", err)
+		return result
+	}
+	result.TotalRecords = count
+
+	return result
+}
+
+func loadEnvFile(filename string) (map[string]string, error) {
+	envVars := make(map[string]string)
+
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open .env_migrate-inventory file: %w", err)
+	}
+	defer file.Close()
+
+	scanner := &strings.Builder{}
+	buf := make([]byte, 1024)
+	for {
+		n, err := file.Read(buf)
+		if n > 0 {
+			scanner.Write(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	for _, line := range strings.Split(scanner.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		eqIndex := strings.Index(line, "=")
+		if eqIndex == -1 {
+			continue
+		}
+
+		key := strings.TrimSpace(line[:eqIndex])
+		value := strings.TrimSpace(line[eqIndex+1:])
+
+		if len(value) >= 2 {
+			if (value[0] == '"' && value[len(value)-1] == '"') ||
+				(value[0] == '\'' && value[len(value)-1] == '\'') {
+				value = value[1 : len(value)-1]
+			}
+		}
+
+		envVars[key] = value
+	}
+
+	return envVars, nil
+}

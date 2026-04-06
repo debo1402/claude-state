@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "plugins": {
+    "gopls-lsp@claude-plugins-official": [
+      {
+        "scope": "user",
+        "installPath": "C:\\Users\\debongg\\.claude\\plugins\\cache\\claude-plugins-official\\gopls-lsp\\1.0.0",
+        "version": "1.0.0",
+        "installedAt": "2026-04-06T07:33:18.436Z",
+        "lastUpdated": "2026-04-06T07:33:18.436Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,1048 @@
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE TABLE IF NOT EXISTS mpos.migrate_inv
+(
+    row integer NOT NULL,
+    trans_date DATE NOT NULL,
+    user_id BIGINT NOT NULL,
+    part_id BIGINT NOT NULL,
+    sloc_id VARCHAR(8) NOT NULL,
+    namapromotor VARCHAR(255) NOT NULL,
+    store VARCHAR(255) NOT NULL,
+    sn VARCHAR(255) NOT NULL,
+    so VARCHAR(255) NOT NULL,
+    dn VARCHAR(255) NOT NULL,
+    pn VARCHAR(255) NOT NULL,
+    gi VARCHAR(255) NOT NULL,
+    dealer VARCHAR(255) NOT NULL,
+    PRIMARY KEY (part_id, sloc_id, so, trans_date)
+);
+
+UPDATE mpos.inventory SET inv_action = 9 WHERE inv_action = 8;
+
+CREATE TABLE mpos.inventory2 AS SELECT * FROM mpos.inventory;
+
+CREATE OR REPLACE PROCEDURE mpos.fix_inventory_balance(p_sloc_id VARCHAR(8))
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    rec_part     RECORD;
+    rec_inv      RECORD;
+    tmp          RECORD;
+    v_stock      INTEGER;
+    v_reserved   INTEGER;
+    v_transit    INTEGER;
+    v_balance    INTEGER;
+    v_index      INTEGER := 0;
+    v_inv_ts        TIMESTAMP;
+    rec_action6     RECORD;
+    insert_action5  BOOLEAN := FALSE;
+BEGIN
+
+    -- Delete inventory2 rows where ref_no = 'Migration04022026'
+    DELETE FROM mpos.inventory2
+    WHERE sloc_id = p_sloc_id
+      AND ref_no  = 'Migration04022026';
+
+    RAISE NOTICE 'Deleted inventory2 rows with ref_no = Migration04022026 for sloc_id: %', p_sloc_id;
+
+    -- Delete pn_serial where part_sn_desc = 'Migration04022026'
+    DELETE FROM mpos.pn_serial
+    WHERE part_sn_desc   = 'Migration04022026'  
+      AND part_curr_sloc = p_sloc_id;
+
+    RAISE NOTICE 'Deleted pn_serial where part_sn_desc = Migration04022026 for sloc_id: %', p_sloc_id;
+
+    -- Delete duplicate action 5 rows, keep only the earliest created per part_id + sloc_id + ref_no
+    DELETE FROM mpos.inventory2
+    WHERE sloc_id = p_sloc_id
+      AND inv_action = 5
+      AND created NOT IN (
+            SELECT MIN(created)
+            FROM mpos.inventory2
+            WHERE sloc_id  = p_sloc_id
+              AND inv_action = 5
+            GROUP BY part_id, sloc_id, ref_no
+      );
+
+    RAISE NOTICE 'Deleted duplicate action 5 rows, keeping earliest created for sloc_id: %', p_sloc_id;
+
+    -- 1st LOOP: Get distinct part_id by given sloc_id from inventory2
+    FOR rec_part IN
+        SELECT part_id
+        FROM mpos.inventory2
+        WHERE sloc_id = p_sloc_id
+        GROUP BY part_id
+    LOOP
+
+        tmp := NULL;
+        v_index := 0;  
+
+        -- 2nd LOOP: Get all records for the given sloc_id and part_id, ordered by inv_ts and created
+        FOR rec_inv IN
+            SELECT *
+            FROM mpos.inventory2
+            WHERE sloc_id = p_sloc_id
+              AND part_id = rec_part.part_id
+            ORDER BY inv_ts, created
+        LOOP
+
+            IF tmp IS NULL THEN
+                tmp := rec_inv;
+            END IF;
+
+            v_index := v_index + 1;
+            insert_action5 := FALSE;
+
+            -- Skip if ref_no contains 'Migration'
+            -- IF rec_inv.ref_no ILIKE '%Migration%' OR v_index = 1 THEN
+            IF v_index = 1 AND rec_inv.ref_no ILIKE '%Migration%' THEN
+                tmp := rec_inv;
+                CONTINUE;
+            END IF;
+
+            -- Check if current rec_inv still exists in the table
+            IF NOT EXISTS (
+                SELECT 1
+                FROM mpos.inventory2
+                WHERE part_id = rec_inv.part_id
+                  AND sloc_id = rec_inv.sloc_id
+                  AND ref_no  = rec_inv.ref_no
+                  AND created = rec_inv.created
+            ) THEN
+                RAISE NOTICE 'Row no longer exists, skipping part_id: %, sloc_id: %, ref_no: %, created: %',
+                    rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no, rec_inv.created;
+                CONTINUE;
+            END IF;
+
+            -- Calculate values based on inv_action
+            IF rec_inv.inv_action = 6 THEN
+
+                -- If multiple action 6 exists, delete action 6 with the farthest created from action 2
+                -- and also delete action 6 where inv_ts > action 2's inv_ts
+                IF EXISTS (
+                    SELECT 1
+                    FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 6
+                    HAVING COUNT(*) > 1
+                ) THEN
+                    DELETE FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 6
+                      AND (
+                            -- Condition 1: inv_ts > action 2's inv_ts
+                            inv_ts > (
+                                SELECT inv_ts
+                                FROM mpos.inventory2
+                                WHERE part_id    = rec_inv.part_id
+                                  AND sloc_id    = rec_inv.sloc_id
+                                  AND ref_no     = rec_inv.ref_no
+                                  AND inv_action = 2
+                                LIMIT 1
+                            )
+                            OR
+                            -- Condition 2: farthest created from action 2's created
+                            created = (
+                                SELECT a6.created
+                                FROM mpos.inventory2 a6
+                                WHERE a6.part_id    = rec_inv.part_id
+                                  AND a6.sloc_id    = rec_inv.sloc_id
+                                  AND a6.ref_no     = rec_inv.ref_no
+                                  AND a6.inv_action = 6
+                                ORDER BY ABS(
+                                    EXTRACT(EPOCH FROM (
+                                        a6.created - (
+                                            SELECT created
+                                            FROM mpos.inventory2
+                                            WHERE part_id    = rec_inv.part_id
+                                              AND sloc_id    = rec_inv.sloc_id
+                                              AND ref_no     = rec_inv.ref_no
+                                              AND inv_action = 2
+                                            LIMIT 1
+                                        )
+                                    ))
+                                ) DESC
+                                LIMIT 1
+                            )
+                      );
+
+                    RAISE NOTICE 'Deleted duplicate action 6 rows (inv_ts > action 2 inv_ts OR farthest created) for part_id: %, sloc_id: %, ref_no: %',
+                        rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+                        
+                    -- If the current rec_inv was the one deleted, skip to next iteration
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 6
+                          AND created    = rec_inv.created
+                    ) THEN
+                        RAISE NOTICE 'CONTINUE';
+                        CONTINUE;
+                    END IF;
+                    RAISE NOTICE 'SKIP THE CONTINUE';
+                END IF;
+
+                -- Check if action 6's created is more than action 2's created
+                IF rec_inv.created > (
+                    SELECT created
+                    FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 2
+                    LIMIT 1
+                ) THEN
+                    -- Action 6 created > action 2 created, carry forward stock, balance and reserved
+                    v_stock    := COALESCE(tmp.inv_stock, 0);
+                    v_reserved := COALESCE(tmp.inv_reserved, 0);
+                    v_transit  := COALESCE(tmp.inv_transit, 0);
+                    v_balance  := COALESCE(tmp.inv_balance, 0);
+
+                    RAISE NOTICE 'SO % action 6 is greater than action 2', rec_inv.ref_no;
+
+                ELSE
+                    v_stock    := COALESCE(tmp.inv_stock, 0) - rec_inv.inv_qty;
+                    v_reserved := COALESCE(tmp.inv_reserved, 0) + rec_inv.inv_qty;
+                    v_transit  := COALESCE(tmp.inv_transit, 0);
+                    v_balance  := COALESCE(tmp.inv_balance, 0);
+                    
+                    RAISE NOTICE 'SO % action 6 is less than action 2', rec_inv.ref_no;
+                END IF;
+
+                -- If action 2 and action 5 don't exist and action 6 created is not today, insert new action 5 row
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action IN (2, 5)
+                ) AND DATE(rec_inv.created) != CURRENT_DATE THEN
+
+                    INSERT INTO mpos.inventory2 (
+                        part_id,
+                        sloc_id,
+                        ref_no,
+                        inv_ts,
+                        inv_action,
+                        inv_qty,
+                        inv_transit,
+                        inv_reserved,
+                        inv_stock,
+                        inv_balance,
+                        inv_status,
+                        created,
+                        modified,
+                        modified_by
+                    )
+                    VALUES (
+                        rec_inv.part_id,
+                        rec_inv.sloc_id,
+                        rec_inv.ref_no,
+                        rec_inv.inv_ts,
+                        5,
+                        rec_inv.inv_qty,
+                        v_transit,
+                        v_reserved - rec_inv.inv_qty,
+                        v_stock + rec_inv.inv_qty,
+                        v_balance,
+                        rec_inv.inv_status,
+                        rec_inv.created + INTERVAL '1 second',  -- 1 second after action 6's created
+                        rec_inv.modified,
+                        1
+                    );
+
+                    RAISE NOTICE 'Inserted new action 5 row for part_id: %, sloc_id: %, ref_no: %, created: %',
+                        rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no, rec_inv.created;
+
+                    -- Update tmp with the new action 5 inserted data
+                    tmp.part_id      := rec_inv.part_id;
+                    tmp.sloc_id      := rec_inv.sloc_id;
+                    tmp.ref_no       := rec_inv.ref_no;
+                    tmp.inv_ts       := rec_inv.inv_ts;
+                    tmp.inv_action   := 5;
+                    tmp.inv_qty      := rec_inv.inv_qty;
+                    tmp.inv_transit  := v_transit;
+                    tmp.inv_reserved := v_reserved - rec_inv.inv_qty;
+                    tmp.inv_stock    := v_stock + rec_inv.inv_qty;
+                    tmp.inv_balance  := v_balance;
+                    tmp.inv_status   := rec_inv.inv_status;
+                    tmp.created      := rec_inv.created;
+                    tmp.modified     := rec_inv.modified;
+                    tmp.modified_by  := 1;
+
+                    insert_action5 := TRUE;
+
+                END IF;
+
+            ELSIF rec_inv.inv_action = 4 THEN
+                v_stock    := COALESCE(tmp.inv_stock, 0) - rec_inv.inv_qty;
+                v_reserved := COALESCE(tmp.inv_reserved, 0) + rec_inv.inv_qty;
+                v_transit  := COALESCE(tmp.inv_transit, 0);
+                v_balance  := COALESCE(tmp.inv_balance, 0);
+
+            ELSIF rec_inv.inv_action = 2 AND rec_inv.ref_no LIKE 'SO-%' THEN
+
+                    -- Check if action 5 exists with same ref_no, if yes delete it
+                    IF EXISTS (
+                        SELECT 1
+                        FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 5
+                    ) THEN
+                        DELETE FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 5;
+
+                        RAISE NOTICE 'Deleted action 5 row for part_id: %, sloc_id: %, ref_no: %',
+                            rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+                    END IF;
+
+                    -- If multiple action 2 exists, delete the latest created
+                    IF EXISTS (
+                        SELECT 1
+                        FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 2
+                        HAVING COUNT(*) > 1
+                    ) THEN
+                        DELETE FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 2
+                          AND created = (
+                                SELECT created
+                                FROM mpos.inventory2
+                                WHERE part_id    = rec_inv.part_id
+                                  AND sloc_id    = rec_inv.sloc_id
+                                  AND ref_no     = rec_inv.ref_no
+                                  AND inv_action = 2
+                                ORDER BY created DESC
+                                LIMIT 1
+                          );
+
+                        RAISE NOTICE 'Deleted latest action 2 row for part_id: %, sloc_id: %, ref_no: %',
+                            rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+
+                        -- If current rec_inv was the deleted one, skip to next iteration
+                        IF NOT EXISTS (
+                            SELECT 1
+                            FROM mpos.inventory2
+                            WHERE part_id    = rec_inv.part_id
+                              AND sloc_id    = rec_inv.sloc_id
+                              AND ref_no     = rec_inv.ref_no
+                              AND inv_action = 2
+                              AND created    = rec_inv.created
+                        ) THEN
+                            CONTINUE;
+                        END IF;
+
+                    END IF;
+
+                    -- Query action 6 with same ref_no
+                    SELECT *
+                    INTO rec_action6
+                    FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 6
+                    LIMIT 1;
+
+                    -- Check if action 5 exists with same ref_no, if yes delete it
+                    IF EXISTS (
+                        SELECT 1
+                        FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 5
+                    ) THEN
+                        DELETE FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 5;
+
+                        RAISE NOTICE 'Deleted action 5 row for part_id: %, sloc_id: %, ref_no: % -',
+                            rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+                    END IF;
+
+                    -- Condition 1: 1st index, only reduce balance
+                    IF v_index = 1 THEN
+                        v_stock    := 0 - rec_inv.inv_qty;
+                        v_reserved := 0;
+                        v_transit  := 0;
+                        v_balance  := 0 - rec_inv.inv_qty;
+
+                        RAISE NOTICE 'Action 2 - 1st index, only reduce balance for part_id: %, ref_no: %',
+                            rec_inv.part_id, rec_inv.ref_no;
+
+                    -- Condition 2: previous stock = 0 and no action 6 for this ref_no, only reduce balance
+                    -- ELSIF COALESCE(tmp.inv_stock, 0) = 0 AND rec_action6 IS NULL THEN
+                    --     v_stock    := COALESCE(tmp.inv_stock, 0);
+                    --     v_reserved := COALESCE(tmp.inv_reserved, 0);
+                    --     v_transit  := COALESCE(tmp.inv_transit, 0);
+                    --     v_balance  := COALESCE(tmp.inv_balance, 0) - rec_inv.inv_qty;
+
+                    --     RAISE NOTICE 'Action 2 - previous stock = 0 and no action 6, only reduce balance for part_id: %, ref_no: %',
+                    --         rec_inv.part_id, rec_inv.ref_no;
+
+                    ELSIF rec_action6 IS NULL THEN
+                        -- Action 6 doesn't exist, only reduce inv_stock and inv_balance
+                        v_stock    := COALESCE(tmp.inv_stock, 0) - rec_inv.inv_qty;
+                        v_reserved := COALESCE(tmp.inv_reserved, 0);
+                        v_transit  := COALESCE(tmp.inv_transit, 0);
+                        v_balance  := COALESCE(tmp.inv_balance, 0) - rec_inv.inv_qty;
+
+                    ELSIF rec_action6.created > rec_inv.created THEN
+                        -- Action 6 created > action 2 created
+                        v_stock    := COALESCE(tmp.inv_stock, 0) - rec_inv.inv_qty;
+                        v_reserved := COALESCE(tmp.inv_reserved, 0);
+                        v_transit  := COALESCE(tmp.inv_transit, 0);
+                        v_balance  := COALESCE(tmp.inv_stock, 0) - rec_inv.inv_qty;
+
+                    ELSE
+                        -- Action 6 exists and created <= action 2 created
+                        v_stock    := COALESCE(tmp.inv_stock, 0);
+                        v_reserved := COALESCE(tmp.inv_reserved, 0) - rec_inv.inv_qty;
+                        v_transit  := COALESCE(tmp.inv_transit, 0);
+                        v_balance  := COALESCE(tmp.inv_balance, 0) - rec_inv.inv_qty;
+
+                    END IF;
+
+            ELSIF rec_inv.inv_action = 5 THEN
+
+                -- Check if action 2 exists with same ref_no and part_id
+                IF EXISTS (
+                    SELECT 1
+                    FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 2
+                ) THEN
+                    -- Delete action 5 and skip recording to tmp
+                    DELETE FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 5;
+
+                    RAISE NOTICE 'Deleted action 5 row for part_id: %, sloc_id: %, ref_no: % --',
+                        rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+
+                    CONTINUE; -- Skip to next iteration, don't update tmp
+
+                ELSE
+                    v_stock    := COALESCE(tmp.inv_stock, 0) + rec_inv.inv_qty;
+                    v_reserved := COALESCE(tmp.inv_reserved, 0) - rec_inv.inv_qty;
+                    v_transit  := COALESCE(tmp.inv_transit, 0);
+                    v_balance  := COALESCE(tmp.inv_balance, 0);
+
+                END IF;
+
+            ELSIF rec_inv.inv_action = 3 THEN
+
+                IF tmp.ref_no ILIKE '%Migration%' OR v_index = 1 THEN
+                    v_stock    := COALESCE(tmp.inv_stock, 0);
+                    v_reserved := COALESCE(tmp.inv_reserved, 0);
+                    v_transit  := rec_inv.inv_qty;
+                    v_balance  := COALESCE(tmp.inv_balance, 0);
+
+                ELSE
+                    v_stock    := COALESCE(tmp.inv_stock, 0);
+                    v_reserved := COALESCE(tmp.inv_reserved, 0);
+                    v_transit  := COALESCE(tmp.inv_transit, 0) + rec_inv.inv_qty;
+                    v_balance  := COALESCE(tmp.inv_balance, 0);
+
+                END IF;
+
+           ELSIF rec_inv.inv_action = 1 THEN
+
+                -- If multiple action 1 exists, delete the latest created
+                IF EXISTS (
+                    SELECT 1
+                    FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 1
+                    HAVING COUNT(*) > 1
+                ) THEN
+                    DELETE FROM mpos.inventory2
+                    WHERE part_id    = rec_inv.part_id
+                      AND sloc_id    = rec_inv.sloc_id
+                      AND ref_no     = rec_inv.ref_no
+                      AND inv_action = 1
+                      AND created = (
+                            SELECT created
+                            FROM mpos.inventory2
+                            WHERE part_id    = rec_inv.part_id
+                              AND sloc_id    = rec_inv.sloc_id
+                              AND ref_no     = rec_inv.ref_no
+                              AND inv_action = 1
+                            ORDER BY created DESC
+                            LIMIT 1
+                      );
+
+                    RAISE NOTICE 'Deleted latest action 1 row for part_id: %, sloc_id: %, ref_no: %',
+                        rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+
+                    -- If current rec_inv was the deleted one, skip to next iteration
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM mpos.inventory2
+                        WHERE part_id    = rec_inv.part_id
+                          AND sloc_id    = rec_inv.sloc_id
+                          AND ref_no     = rec_inv.ref_no
+                          AND inv_action = 1
+                          AND created    = rec_inv.created
+                    ) THEN
+                        CONTINUE;
+                    END IF;
+
+                END IF;
+
+                IF rec_inv.ref_no ILIKE '%Migration%' THEN
+                    v_stock    := COALESCE(tmp.inv_stock, 0) + rec_inv.inv_qty;
+                    v_reserved := COALESCE(tmp.inv_reserved, 0);
+                    v_transit  := COALESCE(tmp.inv_transit, 0);
+                    v_balance  := COALESCE(tmp.inv_balance, 0) + rec_inv.inv_qty;
+
+                ELSE
+                    v_stock    := COALESCE(tmp.inv_stock, 0) + rec_inv.inv_qty;
+                    v_reserved := COALESCE(tmp.inv_reserved, 0);
+                    v_transit  := COALESCE(tmp.inv_transit, 0) - rec_inv.inv_qty;
+                    v_balance  := COALESCE(tmp.inv_balance, 0) + rec_inv.inv_qty;
+
+                END IF;
+                
+            ELSIF rec_inv.inv_action = 9 THEN
+                v_stock    := COALESCE(tmp.inv_stock, 0);
+                v_reserved := COALESCE(tmp.inv_reserved, 0) - rec_inv.inv_qty;
+                v_transit  := COALESCE(tmp.inv_transit, 0);
+                v_balance  := COALESCE(tmp.inv_balance, 0) - rec_inv.inv_qty;
+
+            ELSE
+                -- No matching action, carry forward tmp values
+                v_stock    := COALESCE(tmp.inv_stock, 0);
+                v_reserved := COALESCE(tmp.inv_reserved, 0);
+                v_transit  := COALESCE(tmp.inv_transit, 0);
+                v_balance  := COALESCE(tmp.inv_balance, 0);
+
+            END IF;
+
+            -- Single UPDATE after all calculations
+           UPDATE mpos.inventory2
+            SET
+                inv_stock    = v_stock,
+                inv_reserved = v_reserved,
+                inv_transit  = v_transit,
+                inv_balance  = v_balance
+            WHERE part_id = rec_inv.part_id
+              AND sloc_id  = rec_inv.sloc_id
+              AND ref_no   = rec_inv.ref_no
+              AND created  = rec_inv.created;
+
+            rec_inv.inv_stock    := v_stock;
+            rec_inv.inv_reserved := v_reserved;
+            rec_inv.inv_transit  := v_transit;
+            rec_inv.inv_balance  := v_balance;
+
+            IF insert_action5 = FALSE THEN
+                tmp := rec_inv;
+            END IF;
+
+            RAISE NOTICE 'tmp data %', rec_inv;
+        END LOOP;
+
+    END LOOP;
+
+    RAISE NOTICE 'Balance fix completed for sloc_id: %', p_sloc_id;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE mpos.fix_double_so(p_sloc_id VARCHAR(8))
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    rec_part     RECORD;
+    rec_inv      RECORD;
+    rec_serial   RECORD;
+    rec_deleted  RECORD;
+BEGIN
+    -- 1st LOOP: Get distinct part_id by given sloc_id from inventory2
+    FOR rec_part IN
+        SELECT part_id
+        FROM mpos.inventory2
+        WHERE sloc_id = p_sloc_id
+        GROUP BY part_id
+    LOOP
+
+        -- 2nd LOOP: Get all records for the given sloc_id and part_id, ordered by inv_ts and created
+        FOR rec_inv IN
+            SELECT *
+            FROM mpos.inventory2
+            WHERE sloc_id  = p_sloc_id
+              AND part_id  = rec_part.part_id
+              AND inv_action = 2
+              AND ref_no LIKE 'SO-%'
+            ORDER BY inv_ts, created
+            LOOP
+
+            RAISE NOTICE 'rec_inv part_id found:: part_id:%, sloc_id:%, ref_no:%', rec_inv.part_id, rec_inv.sloc_id, rec_inv.ref_no;
+
+            -- Check if sloc_sales_detail has part_so_status = 3 (CANCEL)
+            -- for this ref_no and part_id
+            -- Prevent cancellation logic if this SO exists in migrate_inv
+            IF EXISTS (
+                SELECT 1
+                FROM mpos.sloc_sales_detail
+                WHERE part_so_id      = rec_inv.ref_no
+                  AND part_id        = rec_inv.part_id
+                  AND part_so_status = 3  -- CANCEL
+            ) AND NOT EXISTS (
+                SELECT 1
+                FROM mpos.sloc_sales_detail
+                WHERE part_so_id      = rec_inv.ref_no
+                  AND part_id        = rec_inv.part_id
+                  AND part_so_status = 2  -- should NOT exist
+            ) AND NOT EXISTS (
+                SELECT 1
+                FROM mpos.migrate_inv
+                WHERE so = rec_inv.ref_no
+            ) THEN
+
+                RAISE NOTICE 'Found cancelled SO in sloc_sales_detail: part_id: %, ref_no: %',
+                    rec_inv.part_id, rec_inv.ref_no;
+
+                -- Replace action 2 with action 5 in inventory2
+                UPDATE mpos.inventory2
+                SET inv_action = 5
+                WHERE part_id    = rec_inv.part_id
+                  AND sloc_id    = rec_inv.sloc_id
+                  AND ref_no     = rec_inv.ref_no
+                  AND inv_action = 2;
+
+                RAISE NOTICE 'Changed inv_action 2 -> 5 for part_id: %, ref_no: %',
+                    rec_inv.part_id, rec_inv.ref_no;
+
+                -- Update pn_serial: set part_sn_desc = '' and part_so_status = 1
+                UPDATE mpos.pn_serial
+                SET part_sn_desc   = '',
+                    part_status = 1
+                WHERE part_sn_desc   = rec_inv.ref_no
+                  AND part_id        = rec_inv.part_id
+                  AND part_curr_sloc = rec_inv.sloc_id;
+
+                RAISE NOTICE 'Reset pn_serial part_sn_desc and part_so_status for part_id: %, ref_no: %',
+                    rec_inv.part_id, rec_inv.ref_no;
+
+            END IF;
+
+            -- Check sis_so_reply for multiple ref_no (sis_sodsi) per serialnumber + sloc
+            -- If multiple exists, delete where sis_sosap = 0 and also delete from inventory2
+            FOR rec_deleted IN
+                SELECT sis_sodsi, sis_serialnumber
+                FROM mpos.sis_so_reply
+                WHERE sis_sloc        = rec_inv.sloc_id
+                  AND sis_serialnumber IN (
+                        SELECT sis_serialnumber
+                        FROM mpos.sis_so_reply
+                        WHERE sis_sloc = rec_inv.sloc_id
+                        GROUP BY sis_serialnumber
+                        HAVING COUNT(DISTINCT sis_sodsi) > 1
+                  )
+                  AND sis_sosap = 0
+            LOOP
+
+                -- Skip if sis_serialnumber = 'NON-SN'
+                IF rec_deleted.sis_serialnumber ILIKE '%NON-SN%' THEN
+                    RAISE NOTICE 'Skipping NON-SN serialnumber for sis_sodsi: %, sloc_id: %',
+                        rec_deleted.sis_sodsi, rec_inv.sloc_id;
+                    CONTINUE;
+                END IF;
+
+                RAISE NOTICE 'Found duplicate sis_sodsi to delete - sis_serialnumber: %, sis_sodsi: %, sloc_id: %',
+                    rec_deleted.sis_serialnumber, rec_deleted.sis_sodsi, rec_inv.sloc_id;
+
+                -- Delete from sis_so_reply where sis_sosap = 0 and multiple ref_no exists
+                DELETE FROM mpos.sis_so_reply
+                WHERE sis_sloc        = rec_inv.sloc_id
+                  AND sis_serialnumber = rec_deleted.sis_serialnumber
+                  AND sis_sodsi        = rec_deleted.sis_sodsi
+                  AND sis_sosap        = 0;
+
+                RAISE NOTICE 'Deleted sis_so_reply with sis_sodsi: %, sis_serialnumber: %, sloc_id: %',
+                    rec_deleted.sis_sodsi, rec_deleted.sis_serialnumber, rec_inv.sloc_id;
+
+                -- Also delete the matching ref_no from inventory2
+                DELETE FROM mpos.inventory2
+                WHERE sloc_id = rec_inv.sloc_id
+                  AND ref_no  = rec_deleted.sis_sodsi;
+
+                RAISE NOTICE 'Deleted inventory2 rows with ref_no: %, sloc_id: %',
+                    rec_deleted.sis_sodsi, rec_inv.sloc_id;
+
+            END LOOP;
+            
+            -- Select from pn_serial based on migrate_inv lookup
+            FOR rec_serial IN
+                SELECT ps.*
+                FROM mpos.pn_serial ps
+                WHERE ps.part_id        = rec_inv.part_id
+                  AND ps.part_curr_sloc = rec_inv.sloc_id
+                  AND ps.part_serial    IN (
+                        SELECT mi.sn
+                        FROM mpos.migrate_inv mi
+                        WHERE mi.so      = rec_inv.ref_no
+                          AND mi.part_id = rec_inv.part_id
+                          AND mi.sloc_id = rec_inv.sloc_id
+                  )
+            LOOP
+
+                RAISE NOTICE 'rec_serial part_serial found::%', rec_serial.part_serial;
+                -- If part_sn_desc is empty, update part_sn_desc and part_status
+                IF rec_serial.part_sn_desc IS NULL OR TRIM(rec_serial.part_sn_desc) = '' THEN
+                    UPDATE mpos.pn_serial
+                    SET
+                        part_sn_desc = rec_inv.ref_no,
+                        part_status  = 3
+                    WHERE part_id       = rec_serial.part_id
+                      AND part_serial    = rec_serial.part_serial
+                      AND part_curr_sloc = rec_serial.part_curr_sloc;
+
+                    RAISE NOTICE 'Updated pn_serial part_sn_desc and part_status for part_id: %, part_serial: %, part_curr_sloc: %',
+                        rec_serial.part_id, rec_serial.part_serial, rec_serial.part_curr_sloc;
+
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM mpos.invoice
+                        WHERE invoice_id = rec_inv.ref_no
+                          AND part_so_id = rec_inv.ref_no
+                          AND sloc_id    = rec_inv.sloc_id
+                    ) THEN
+                        INSERT INTO mpos.invoice (
+                            invoice_id,
+                            part_so_id,
+                            sloc_id,
+                            created,
+                            created_by
+                        )
+                        VALUES (
+                            rec_inv.ref_no,
+                            rec_inv.ref_no,
+                            rec_inv.sloc_id,
+                            rec_inv.inv_ts,
+                            1
+                        );
+
+                        RAISE NOTICE 'Inserted invoice for invoice_id: %, part_so_id: %, sloc_id: %',
+                            rec_inv.ref_no, rec_inv.ref_no, rec_inv.sloc_id;
+
+                    ELSE
+                        RAISE NOTICE 'Invoice already exists for invoice_id: %, part_so_id: %, sloc_id: %',
+                            rec_inv.ref_no, rec_inv.ref_no, rec_inv.sloc_id;
+
+                    END IF;
+                ELSE
+                    -- Compare existing part_sn_desc with given ref_no
+                    RAISE NOTICE 'part_sn_desc already exists. part_id: %, part_serial: %, part_curr_sloc: % | existing part_sn_desc: % | given ref_no: % | match: %',
+                        rec_serial.part_id,
+                        rec_serial.part_serial,
+                        rec_serial.part_curr_sloc,
+                        rec_serial.part_sn_desc,
+                        rec_inv.ref_no,
+                        CASE 
+                            WHEN rec_serial.part_sn_desc = rec_inv.ref_no THEN 'YES'
+                            ELSE 'NO'
+                        END;
+
+                    -- If part_sn_desc exists and does not match ref_no
+                    IF rec_serial.part_sn_desc != rec_inv.ref_no THEN
+
+                        -- Delete duplicate sis_so_reply if multiple sis_sloc + sis_serialnumber exists
+                        -- but only delete where sis_pgistat = 0
+                        IF EXISTS (
+                            SELECT 1
+                            FROM mpos.sis_so_reply
+                            WHERE sis_sloc        = rec_inv.sloc_id
+                              AND sis_serialnumber = rec_serial.part_serial
+                            HAVING COUNT(*) > 1
+                        ) THEN
+
+                            -- Log which sis_sodsi will be deleted before deleting
+                            FOR rec_deleted IN
+                                SELECT sis_sodsi
+                                FROM mpos.sis_so_reply
+                                WHERE sis_sloc        = rec_inv.sloc_id
+                                  AND sis_serialnumber = rec_serial.part_serial
+                                  AND sis_sodsi = rec_inv.ref_no
+                                  AND sis_pgistat      = 0
+                            LOOP
+                                RAISE NOTICE 'Deleting duplicate sis_so_reply - part_serial: %, sloc_id: %, sis_sodsi: %',
+                                    rec_serial.part_serial, rec_inv.sloc_id, rec_deleted.sis_sodsi;
+                            END LOOP;
+
+                            DELETE FROM mpos.sis_so_reply
+                            WHERE sis_sloc        = rec_inv.sloc_id
+                              AND sis_serialnumber = rec_serial.part_serial
+                              AND sis_sodsi = rec_inv.ref_no
+                              AND sis_pgistat      = 0;
+
+                            RAISE NOTICE 'Deleted duplicate sis_so_reply with sis_pgistat = 0 for part_serial: %, sloc_id: %',
+                                rec_serial.part_serial, rec_inv.sloc_id;
+
+                        END IF;
+
+                        -- Query sis_so_reply with the old part_sn_desc
+                        IF EXISTS (
+                            SELECT 1
+                            FROM mpos.sis_so_reply
+                            WHERE sis_sloc         = rec_inv.sloc_id
+                              AND sis_sodsi         = rec_serial.part_sn_desc
+                              AND sis_serialnumber  = rec_serial.part_serial
+                        ) THEN
+
+                            RAISE NOTICE 'Found sis_so_reply for part_serial: %, old sis_sodsi: %, new ref_no: %',
+                                rec_serial.part_serial, rec_serial.part_sn_desc, rec_inv.ref_no;
+
+                            -- 1. Update pn_serial, set part_sn_desc = ref_no
+                            UPDATE mpos.pn_serial
+                            SET
+                                part_sn_desc = rec_inv.ref_no
+                            WHERE part_id        = rec_serial.part_id
+                              AND part_serial     = rec_serial.part_serial
+                              AND part_curr_sloc  = rec_serial.part_curr_sloc;
+
+                            RAISE NOTICE 'Updated pn_serial part_sn_desc to % for part_serial: %',
+                                rec_inv.ref_no, rec_serial.part_serial;
+
+                            -- 2. Update sis_so_reply, set sis_transactiondate and sis_sodsi
+                            UPDATE mpos.sis_so_reply
+                            SET
+                                sis_transactiondate = rec_inv.inv_ts,
+                                sis_sodsi           = rec_inv.ref_no
+                            WHERE sis_sloc          = rec_inv.sloc_id
+                              AND sis_sodsi          = rec_serial.part_sn_desc
+                              AND sis_serialnumber   = rec_serial.part_serial;
+
+                            RAISE NOTICE 'Updated sis_so_reply sis_sodsi to % and sis_transactiondate to % for part_serial: %',
+                                rec_inv.ref_no, rec_inv.inv_ts, rec_serial.part_serial;
+
+                            -- 2a. Check if new part_so_id already exists in sloc_sales_detail, if yes delete it
+                            IF EXISTS (
+                                SELECT 1
+                                FROM mpos.sloc_sales_detail
+                                WHERE part_id    = rec_inv.part_id
+                                  AND part_so_id = rec_inv.ref_no
+                            ) THEN
+                                DELETE FROM mpos.sloc_sales_detail
+                                WHERE part_id    = rec_inv.part_id
+                                  AND part_so_id = rec_inv.ref_no;
+
+                                RAISE NOTICE 'Deleted duplicate sloc_sales_detail with new part_so_id: % for part_id: %',
+                                    rec_inv.ref_no, rec_inv.part_id;
+                            END IF;
+
+                            -- Update sloc_sales_detail set part_so_id and part_so_trans_date
+                            UPDATE mpos.sloc_sales_detail
+                            SET
+                                part_so_id         = rec_inv.ref_no,
+                                part_so_trans_date = rec_inv.inv_ts
+                            WHERE part_id    = rec_inv.part_id
+                              AND part_so_id = rec_serial.part_sn_desc;
+
+                            RAISE NOTICE 'Updated sloc_sales_detail part_so_id from % to % and part_so_trans_date to % for part_id: %',
+                                rec_serial.part_sn_desc, rec_inv.ref_no, rec_inv.inv_ts, rec_inv.part_id;
+
+                            -- 2b. Update invoice
+                            IF EXISTS (
+                                SELECT 1
+                                FROM mpos.invoice
+                                WHERE part_so_id = rec_serial.part_sn_desc
+                                  AND sloc_id    = rec_inv.sloc_id
+                            ) THEN
+
+                                -- Delete existing invoice rows with new ref_no to prevent duplicate key
+                                IF EXISTS (
+                                    SELECT 1
+                                    FROM mpos.invoice
+                                    WHERE part_so_id = rec_inv.ref_no
+                                      AND sloc_id    = rec_inv.sloc_id
+                                ) THEN
+                                    DELETE FROM mpos.invoice
+                                    WHERE part_so_id = rec_inv.ref_no
+                                      AND sloc_id    = rec_inv.sloc_id;
+
+                                    RAISE NOTICE 'Deleted conflicting invoice with part_so_id: %, sloc_id: % before update',
+                                        rec_inv.ref_no, rec_inv.sloc_id;
+                                END IF;
+
+                                -- Delete old invoice row and re-insert with new values
+                                -- to safely update the primary key columns
+                                INSERT INTO mpos.invoice (
+                                    invoice_id,
+                                    part_so_id,
+                                    sloc_id,
+                                    created,
+                                    created_by
+                                )
+                                SELECT
+                                    CASE
+                                        WHEN invoice_id = part_so_id THEN rec_inv.ref_no
+                                        ELSE invoice_id
+                                    END,
+                                    rec_inv.ref_no,
+                                    sloc_id,
+                                    created,
+                                    created_by
+                                FROM mpos.invoice
+                                WHERE part_so_id = rec_serial.part_sn_desc
+                                  AND sloc_id    = rec_inv.sloc_id;
+
+                                DELETE FROM mpos.invoice
+                                WHERE part_so_id = rec_serial.part_sn_desc
+                                  AND sloc_id    = rec_inv.sloc_id;
+
+                                RAISE NOTICE 'Re-inserted invoice with new part_so_id from % to % for sloc_id: %',
+                                    rec_serial.part_sn_desc, rec_inv.ref_no, rec_inv.sloc_id;
+
+                            ELSE
+                                RAISE NOTICE 'No invoice found for part_so_id: %, sloc_id: %, skipping update',
+                                    rec_serial.part_sn_desc, rec_inv.sloc_id;
+
+                            END IF;
+                                
+                            -- 3. Delete inventory2 rows with the old part_sn_desc as ref_no
+                            DELETE FROM mpos.inventory2
+                            WHERE part_id = rec_inv.part_id
+                              AND sloc_id = rec_inv.sloc_id
+                              AND ref_no  = rec_serial.part_sn_desc;
+
+                            RAISE NOTICE 'Deleted inventory2 rows with old ref_no: % for part_id: %, sloc_id: %',
+                                rec_serial.part_sn_desc, rec_inv.part_id, rec_inv.sloc_id;
+
+                        ELSE
+                            RAISE NOTICE 'No sis_so_reply found for part_serial: %, sis_sodsi: %, sloc_id: %',
+                                rec_serial.part_serial, rec_serial.part_sn_desc, rec_inv.sloc_id;
+
+                            DELETE FROM mpos.inventory2
+                            WHERE part_id = rec_inv.part_id
+                              AND sloc_id = rec_inv.sloc_id
+                              AND ref_no  = rec_serial.part_sn_desc;
+
+                            RAISE NOTICE 'Deleted inventory2 rows with old ref_no: % for part_id: %, sloc_id: %',
+                            rec_serial.part_sn_desc, rec_inv.part_id, rec_inv.sloc_id;
+
+                        END IF;
+
+                    END IF;
+
+                END IF;
+
+            END LOOP;
+
+        END LOOP;
+
+    END LOOP;
+
+    RAISE NOTICE 'Serial balance fix completed for sloc_id: %', p_sloc_id;
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE mpos.sp_check_inv_balance_vs_empty_sn(
+    p_sloc_id CHARACTER VARYING(8)
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    r             RECORD;
+    v_empty_count INT;
+    v_pn_exists   BOOLEAN;
+    v_match_count     INT := 0;
+    v_mismatch_count  INT := 0;
+    v_nonserial_count INT := 0;
+BEGIN
+    RAISE NOTICE '========================================';
+    RAISE NOTICE 'Checking sloc_id: %', p_sloc_id;
+    RAISE NOTICE '========================================';
+
+    -- Loop over each part_id with its latest inv_balance based on inv_ts, created
+    FOR r IN
+        SELECT DISTINCT ON (part_id)
+            part_id,
+            sloc_id,
+            inv_balance
+        FROM mpos.inventory2
+        WHERE sloc_id = p_sloc_id
+        ORDER BY part_id, inv_ts DESC, created DESC
+    LOOP
+        -- Check if this part_id exists in pn_serial at all (regardless of sloc)
+        SELECT EXISTS (
+            SELECT 1
+            FROM mpos.pn_serial
+            WHERE part_id = r.part_id
+        ) INTO v_pn_exists;
+
+        IF NOT v_pn_exists THEN
+            -- Non-serial item, skip comparison but still log it
+            RAISE NOTICE 'part_id: % | sloc_id: % | inv_balance: % | empty_sn_count: N/A | status: NON-SERIAL (IGNORED)',
+                r.part_id,
+                r.sloc_id,
+                r.inv_balance;
+
+            v_nonserial_count := v_nonserial_count + 1;
+
+        ELSE
+            -- Serial item: count rows where part_sn_desc = '' AND part_status = 1
+            -- for the same part_id + sloc_id
+            SELECT COUNT(*)
+            INTO v_empty_count
+            FROM mpos.pn_serial
+            WHERE part_id        = r.part_id
+              AND part_curr_sloc = p_sloc_id
+              AND part_sn_desc   = ''
+              AND part_status    = 1;
+
+            RAISE NOTICE 'part_id: % | sloc_id: % | inv_balance: % | empty_sn_count: % | status: %',
+                r.part_id,
+                r.sloc_id,
+                r.inv_balance,
+                v_empty_count,
+                CASE WHEN r.inv_balance = v_empty_count THEN 'MATCH' ELSE 'MISMATCH' END;
+
+            IF r.inv_balance = v_empty_count THEN
+                v_match_count := v_match_count + 1;
+            ELSE
+                v_mismatch_count := v_mismatch_count + 1;
+            END IF;
+
+        END IF;
+
+    END LOOP;
+
+    RAISE NOTICE '========================================';
+    RAISE NOTICE 'SUMMARY for sloc_id: %', p_sloc_id;
+    RAISE NOTICE 'Total MATCH      : %', v_match_count;
+    RAISE NOTICE 'Total MISMATCH   : %', v_mismatch_count;
+    RAISE NOTICE 'Total NON-SERIAL : %', v_nonserial_count;
+    RAISE NOTICE '========================================';
+END;
+$$;
